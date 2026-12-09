@@ -1,0 +1,4 @@
+# libsqlite3-sys compiles the copy of SQLite that it bundles (rusqlite's
+# bundled feature). SQLite's authors disclaim copyright to it; the build cuts
+# their notice from sqlite3.c into licenses/COPYING.sqlite3.c.
+libsqlite3-sys
