@@ -1,0 +1,336 @@
+name: imessage-exporter
+title: iMessage Exporter
+summary: Exports iMessage and SMS conversations from a macOS chat.db or an iOS backup to text or HTML files, with their attachments.
+homepage: https://github.com/ReagentX/imessage-exporter
+# imessage-exporter and its library, imessage-database, are
+# GPL-3.0-or-later, and so are crabapple and crabstep, the crates that read
+# iOS backups and Apple's typedstream data. Most of the other crates linked
+# into it are MIT, or offer a choice that includes MIT, which the label
+# takes. fdlimit, rpassword and rtoolbox are Apache-2.0 only, and foldhash is
+# Zlib. libsqlite3-sys compiles in the copy of SQLite it bundles, whose
+# authors disclaim copyright and give a blessing in place of a license
+# (blessing). The Rust standard library and the crates it uses are linked in
+# too: MIT or a choice that includes it, with compiler-builtins also under
+# Apache-2.0 WITH LLVM-exception and the Unicode data tables in core under
+# Unicode-3.0. The build stops when a crate linked into imessage-exporter
+# has a license that this label does not cover (the build reads this line).
+# Because the label has a GPL term, the build also copies the source of
+# every crate into the image.
+license: GPL-3.0-or-later AND MIT AND Apache-2.0 AND Zlib AND blessing AND Unicode-3.0 AND Apache-2.0 WITH LLVM-exception
+source-release: true
+upstream:
+  source: github-release
+  repository: ReagentX/imessage-exporter
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 5.0.1
+  # The release tag is built with its Cargo.lock, and cargo checks every crate
+  # it downloads against the checksum there.
+  git:
+    url: https://github.com/ReagentX/imessage-exporter.git
+    tag: '{version}'
+    commit: 33c81a90beb151583983fb6ff000fc6f085ec5e8
+  extra-artifacts:
+    # The Rust release manifest, signed with the Rust release key. The build
+    # installs rustc, cargo, rust-std and rust-src from the archives it lists,
+    # each checked against the SHA-256 the manifest gives. The reconciler moves
+    # version and sha256 to each new stable release once it is a day old.
+    rust-toolchain:
+      version: 1.100.0
+      url: https://static.rust-lang.org/dist/channel-rust-{version}.toml
+      checksums: {url: 'https://static.rust-lang.org/dist/channel-rust-{version}.toml.sha256', algorithm: sha256}
+      signature: https://static.rust-lang.org/dist/channel-rust-{version}.toml.asc
+      sha256: 3051e859570f64a8c5acb9d09e87425db52c7d97287c67e8f6d57d7d34ef9258
+      track:
+        source: html-index
+        url: https://static.rust-lang.org/dist/channel-rust-stable.toml
+        pattern: '^url = "https://static\.rust-lang\.org/dist/(?P<date>\d{4}-\d{2}-\d{2})/rustc-(?P<version>\d+\.\d+\.\d+)-x86_64-unknown-linux-gnu\.tar\.gz"$'
+        versioning: semver
+        cooldown: 1d
+        skip: []
+    # Built from its crate and used only in the build stage. It stores the
+    # list of crates in the imessage-exporter binary, where SBOM tools and
+    # image scanners read it. Update version and sha256 together, with the
+    # checksum from the crates.io index.
+    cargo-auditable:
+      version: 0.7.7
+      url: https://static.crates.io/crates/cargo-auditable/cargo-auditable-{version}.crate
+      sha256: ccdd489bc94d1338cd04389a842e00661300331ec915fb376b4810ef7d480b5d
+image:
+  entrypoint: [imessage-exporter]
+  cmd: [--help]
+test:
+  - |
+    imessage-exporter --version > version.txt
+    test "$(cat version.txt)" = "iMessage Exporter $VERSION" \
+      || { echo "expected 'iMessage Exporter $VERSION', got '$(cat version.txt)'" >&2; exit 1; }
+    imessage-exporter --help > help.txt
+    grep -Fq -- '--copy-method' help.txt || { cat help.txt >&2; exit 1; }
+  - |
+    # imessage-exporter is linked against the C library of the image it was
+    # built in, and its .dep-v0 section lists the crates it was built from.
+    # GNU ld puts the build ID right before the loader's path and tr may keep
+    # its last byte, so the path is matched anywhere in a word.
+    bin=/usr/local/bin/imessage-exporter
+    head -c 4096 "$bin" | LC_ALL=C tr -c 'A-Za-z0-9_./-' '\n' | grep -oE '/lib(64)?/ld-[A-Za-z0-9_.-]+' > loader.txt \
+      || { echo "imessage-exporter names no dynamic loader" >&2; exit 1; }
+    loader=$(head -n 1 loader.txt)
+    test -e "$loader" || { echo "imessage-exporter needs $loader, which is not in the image" >&2; exit 1; }
+    LC_ALL=C grep -Fq .dep-v0 "$bin" || { echo "imessage-exporter has no .dep-v0 section" >&2; exit 1; }
+  - |
+    # A chat.db with one conversation of five messages and three attachments,
+    # in the oldest layout of the message table that imessage-exporter reads.
+    # The entries below use it.
+    base64 -d <<'EOF' | gzip -dc > chat.db
+    H4sIAAAAAAAC/+0YTW/jRHQmtvPRqkIIqqhaClPBQis1cfqxC1JZaGjTVUXaLWkqtlysiT1ppvVH
+    sJ2lEdJKERw4ISSE+AHACQmQgAMSEuIMB7ij1QougNDuAXEADvBsJ7HT9INWHFDJiz0fb57fm3nv
+    zZs32XyuyF1GqpZtUJfMoRjCGC0SghBKwTuMQkjCK0b6GJ0MKZR962vJI8Z/+n2o3kdng7gY92tL
+    SKQzGdy616UVnak16io1amo6U3Ytbh7si0ulQr5cIOX8M8UCOThKJn0M18jqerlwtVCaJu3REDV1
+    M5ZIj47iltIV6L1CH2MyWbr2/Opy5zuyUVpdy5e2ybOF7WnSlsNMl1c5s0m5cL08TRxm3+AqU0xq
+    sDZK405dp80QNfUCTqTHxnDrHl9+ML+gjPXMIcAdOwtYlceSrF8rE1+lI75tfkbwDOBcw/1YQLJt
+    Vbi5yPapUddZVrWMwP63ETwDOIfwIJaQPD7SZ3e+xhyH7rCRdmwOwvMA/kcgYCGV8uwv4R/A/vg3
+    fBf/BM0BnC8QJSGFJVGEEgooBTEGZaxrfxE9hfC7+BH0MTQu/6NUTApSMUdMpGUZt0bDVMwI4kqY
+    i0URUn8yFh0+JBvrDEfSsUH+9+/kf+tbxeKUv//ROMKv40n0JbKgGcKGNIa27huHi0A8mUwlPUDe
+    D57Ly7nl3Mp8IZMDyMx7xRNekQvh0t0vPu8cM8PxD9/5bLGINsQIx4DlKTjO93I0b/2VRUwAjlfO
+    ynFuo2a5FqnalkHcGiMGtfeY2yvG+OT3J5EWAzELZ1XF7DZzsmSFOzXyKHgCrzsE3OXxpyNSxDvf
+    T6I6BilLvpT46Rczk7cZeYkRx+W6TizTu9WRFZtrtBmR9MG3n373BoL6zjcvzvpmBr/YabQ9Y5q4
+    bN/t9c6gN0T6twZ4KwNpJnW5ZSoq1XVmK11OTqOyy9QOM43CPbPzHTDz+orNaJSZh9KYzm8wm0Xw
+    3FE8C0Gs6MH1fAwc4SJrKG6zHqGywKh2e8OHWKdGbaY4LnUbzkGsxm2YMywnynnHthp1xeWu3tml
+    AYb6lAdkUsexVA5L0brBLVQvMDtkvJdBBfRoAdtKo6PuQCbbr9vwAWhHcZipwQKakeGOSpkGetCO
+    nQ4zrF0exBZv/wvoCsIfoa+gWj/VydIaTiTSCwu4lfEjU4c9dV2q1gwIdX6MPQI93BO7jiAik/0H
+    ACwpJIqE6VYlnkhPTOBXgjgZEoWtoR6ZIf7YmBnZG1Wus0iobri8q3uDG207treRTU2nCs4XoXct
+    l+pKpekyp8eRYQupe3AmRDyuBkdFRBndRb5akBLpCxfwazSq8naVOEylR6/N+08nsP/bCL+JH4Dq
+    vwKtmDCMLrZSeSTHkkk4OeeUldXr5a1S4aZc5BWb2k15c21Tznc15MjqnJybk6O0cr6hcYu0Q19W
+    pVW4+WRpPbgDQfjwhjPBf199pMKPjZg3B/zwxGPBHGZPnkOOyjM5OUorr65dVeDoms3WGFfrjYrO
+    Vb/JDRAke60eisR7e3gIXXx54qEJ7EudOVnqfFWeuSRHaeXgIMvWzZ22SGgFEqERDi759se/IPwH
+    /hWqAZxjkAQBY0mQIPPHYkzEAk4JfwOdDK53ABYAAA==
+    EOF
+    test "$(head -c 15 chat.db)" = 'SQLite format 3'
+    # The files the attachment rows point to, in a copy of ~/Library/SMS. The
+    # HEIC and CAF files only have to be copied here; the default image's test
+    # converts real ones.
+    a=att/Attachments
+    mkdir -p "$a/4f/15/at_1_FIXTURE" "$a/0a/10/at_2_FIXTURE" "$a/c3/03/at_3_FIXTURE"
+    echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mNoAAAAggCB2kUIOwAAAABJRU5ErkJggg==' | base64 -d > "$a/4f/15/at_1_FIXTURE/market.png"
+    head -c 1957 /dev/zero > "$a/0a/10/at_2_FIXTURE/IMG_0042.heic"
+    head -c 1000 /dev/zero > "$a/c3/03/at_3_FIXTURE/Audio Message.caf"
+  - |
+    # Dates are shown in the local time zone.
+    export TZ=UTC0
+    # has FILE LINE: FILE has LINE.
+    has() {
+      grep -Fxq -- "$2" "$1" || { echo "$1 has no line '$2':" >&2; cat "$1" >&2; exit 1; }
+    }
+    # Without --attachment-root, attachments are looked for under $HOME.
+    imessage-exporter --diagnostics --db-path chat.db > diag.txt
+    has diag.txt '    Total handles: 1'
+    has diag.txt '    Total messages: 5'
+    has diag.txt '    Date range: Mar 06, 2026  6:30:00 PM to Mar 06, 2026  6:45:02 PM'
+    has diag.txt '                15 minutes, 2 seconds'
+    has diag.txt '    Total attachments: 3'
+    has diag.txt '        Data referenced in table: 2.95 KB'
+    has diag.txt '        Data present on disk: 0.00 B'
+    has diag.txt '    Missing files: 3 (100%)'
+    has diag.txt '        No file located: 3'
+    has diag.txt '    Total chats: 1'
+    has diag.txt '    Total database size: 5.50 KB'
+    has diag.txt '        Tapbacks and poll votes: Detected'
+    has diag.txt '        Reply threads: Not found'
+    # The default image also runs this test, and it has magick and ffmpeg.
+    has diag.txt 'Detected converters:'
+    for c in 'Image converter: (None|magick)' 'Audio converter: (None|ffmpeg)' 'Video converter: (None|ffmpeg)'; do
+      grep -Eqx "    $c" diag.txt || { echo "diag.txt has no line matching '$c':" >&2; cat diag.txt >&2; exit 1; }
+    done
+    has diag.txt 'Done!'
+    imessage-exporter --diagnostics --db-path chat.db --attachment-root "$PWD/att" > diag-root.txt
+    has diag-root.txt '        Data present on disk: 2.95 KB'
+    if grep -F 'Missing files' diag-root.txt >&2; then exit 1; fi
+  - |
+    export TZ=UTC0
+    # clone copies each attachment as it is, named after its row in the
+    # attachment table, into a directory for the conversation.
+    imessage-exporter --db-path chat.db --attachment-root "$PWD/att" --format txt \
+      --copy-method clone --export-path txt > txt.log 2>&1 || { cat txt.log >&2; exit 1; }
+    if grep -F 'Skipping message' txt.log >&2; then exit 1; fi
+    cat > want.txt <<'EOF'
+    Mar 06, 2026  6:30:00 PM (Read by you after 2 minutes, 5 seconds)
+    robin@example.com
+    Are we still on for Friday?
+
+    Mar 06, 2026  6:33:40 PM
+    Me
+    Yes. Fish & chips at 7?
+
+    Mar 06, 2026  6:41:10 PM
+    robin@example.com
+    Photo from the market
+    attachments/0/1.png
+
+    Mar 06, 2026  6:41:15 PM
+    robin@example.com
+    attachments/0/2.heic
+
+    Mar 06, 2026  6:45:02 PM
+    Me
+    attachments/0/3.caf
+
+    EOF
+    out='txt/robin@example.com.txt'
+    cmp want.txt "$out" || { diff want.txt "$out" >&2; exit 1; }
+    test ! -s txt/orphaned.txt
+    a=att/Attachments
+    cmp "$a/4f/15/at_1_FIXTURE/market.png" txt/attachments/0/1.png
+    cmp "$a/0a/10/at_2_FIXTURE/IMG_0042.heic" txt/attachments/0/2.heic
+    cmp "$a/c3/03/at_3_FIXTURE/Audio Message.caf" txt/attachments/0/3.caf
+  - |
+    export TZ=UTC0
+    imessage-exporter -p chat.db -r "$PWD/att" -f html -c clone -o html > html.log 2>&1 \
+      || { cat html.log >&2; exit 1; }
+    out='html/robin@example.com.html'
+    test "$(head -n 1 "$out")" = '<html>'
+    test "$(tail -c 14 "$out")" = '</body></html>'
+    for s in '<span class="sender">robin@example.com</span>' '<span class="sender">Me</span>' \
+        '>Mar 06, 2026  6:33:40 PM</a>' 'Yes. Fish &amp; chips at 7?' \
+        '<img src="attachments/0/1.png" loading="lazy">' '<audio controls src="attachments/0/3.caf"'; do
+      grep -Fq -- "$s" "$out" || { echo "$out does not contain $s" >&2; exit 1; }
+    done
+    cmp txt/attachments/0/1.png html/attachments/0/1.png
+  - |
+    export TZ=UTC0
+    # An unencrypted iOS backup keeps each file under the SHA-1 of its domain
+    # and path; Manifest.plist says whether the backup is encrypted.
+    mkdir -p backup/3d backup/05 backup/4c backup/84
+    cp chat.db backup/3d/3d0d7e5fb2ce288813306e4d4636395e047a3d28
+    a=att/Attachments
+    cp "$a/4f/15/at_1_FIXTURE/market.png" backup/05/054543ae55313a756cb2704d2f649169c5cb02bf
+    cp "$a/0a/10/at_2_FIXTURE/IMG_0042.heic" backup/4c/4c416c544c8f688319f496a75c52da3b674e2c61
+    cp "$a/c3/03/at_3_FIXTURE/Audio Message.caf" backup/84/845cbdf48e22fe10317bbf3b78af524d16a189c7
+    cat > backup/Manifest.plist <<'EOF'
+    <?xml version="1.0" encoding="UTF-8"?>
+    <plist version="1.0">
+    <dict>
+      <key>IsEncrypted</key><false/>
+      <key>Applications</key><dict/>
+      <key>Lockdown</key>
+      <dict>
+        <key>BuildVersion</key><string>23A341</string>
+        <key>DeviceName</key><string>Test iPhone</string>
+        <key>ProductType</key><string>iPhone17,3</string>
+        <key>ProductVersion</key><string>26.0</string>
+        <key>SerialNumber</key><string>TESTSERIAL00</string>
+        <key>UniqueDeviceID</key><string>00008140-000000000000000E</string>
+      </dict>
+    </dict>
+    </plist>
+    EOF
+    imessage-exporter -p backup -f txt -c clone -o ios > ios.log 2>&1 || { cat ios.log >&2; exit 1; }
+    out='ios/robin@example.com.txt'
+    cmp want.txt "$out" || { diff want.txt "$out" >&2; exit 1; }
+    cmp txt/attachments/0/3.caf ios/attachments/0/3.caf
+  - |
+    # Options are checked before anything is read or written.
+    status=0
+    imessage-exporter -p chat.db -f txt -r "$PWD/missing" -o err > err.log 2>&1 || status=$?
+    test "$status" = 1 || { echo "expected exit status 1, got $status" >&2; cat err.log >&2; exit 1; }
+    grep -Fq "Supplied --attachment-root \`$PWD/missing\` does not exist!" err.log || { cat err.log >&2; exit 1; }
+    test ! -e err
+examples:
+  - title: Export a copy of a Mac's ~/Library/Messages to HTML, converting the attachments (default image)
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/imessage-exporter -p Messages/chat.db -r /work/Messages -f html -c full -o export
+  - title: Export an iOS backup made with idevicebackup2 to text files
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/imessage-exporter -p "backup/<udid>" -f txt -c clone -o export
+  - title: Export an encrypted iOS backup, with a prompt for its password
+    command: docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/imessage-exporter -p "backup/<udid>" -f html -c full -o export
+  - title: Show timestamps in your own time zone
+    command: docker run --rm --user "$(id -u):$(id -g)" -e TZ=Europe/Paris -v "$PWD:/work" ghcr.io/randomcontainers/imessage-exporter -p Messages/chat.db -f txt -o export
+  - title: Check a database and the converters the image has
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/imessage-exporter -p Messages/chat.db --diagnostics
+combos:
+  - with: [imagemagick, ffmpeg]
+    default: true
+    base: imagemagick
+    summary: imessage-exporter with ImageMagick and FFmpeg, which --copy-method full uses to convert HEIC photos to JPEG and CAF voice messages and MOV videos to MP4.
+    test:
+      - |
+        base64 -d <<'EOF' | gzip -dc > chat.db
+        H4sIAAAAAAAC/+0YTW/jRHQmtvPRqkIIqqhaClPBQis1cfqxC1JZaGjTVUXaLWkqtlysiT1ppvVH
+        sJ2lEdJKERw4ISSE+AHACQmQgAMSEuIMB7ij1QougNDuAXEADvBsJ7HT9INWHFDJiz0fb57fm3nv
+        zZs32XyuyF1GqpZtUJfMoRjCGC0SghBKwTuMQkjCK0b6GJ0MKZR962vJI8Z/+n2o3kdng7gY92tL
+        SKQzGdy616UVnak16io1amo6U3Ytbh7si0ulQr5cIOX8M8UCOThKJn0M18jqerlwtVCaJu3REDV1
+        M5ZIj47iltIV6L1CH2MyWbr2/Opy5zuyUVpdy5e2ybOF7WnSlsNMl1c5s0m5cL08TRxm3+AqU0xq
+        sDZK405dp80QNfUCTqTHxnDrHl9+ML+gjPXMIcAdOwtYlceSrF8rE1+lI75tfkbwDOBcw/1YQLJt
+        Vbi5yPapUddZVrWMwP63ETwDOIfwIJaQPD7SZ3e+xhyH7rCRdmwOwvMA/kcgYCGV8uwv4R/A/vg3
+        fBf/BM0BnC8QJSGFJVGEEgooBTEGZaxrfxE9hfC7+BH0MTQu/6NUTApSMUdMpGUZt0bDVMwI4kqY
+        i0URUn8yFh0+JBvrDEfSsUH+9+/kf+tbxeKUv//ROMKv40n0JbKgGcKGNIa27huHi0A8mUwlPUDe
+        D57Ly7nl3Mp8IZMDyMx7xRNekQvh0t0vPu8cM8PxD9/5bLGINsQIx4DlKTjO93I0b/2VRUwAjlfO
+        ynFuo2a5FqnalkHcGiMGtfeY2yvG+OT3J5EWAzELZ1XF7DZzsmSFOzXyKHgCrzsE3OXxpyNSxDvf
+        T6I6BilLvpT46Rczk7cZeYkRx+W6TizTu9WRFZtrtBmR9MG3n373BoL6zjcvzvpmBr/YabQ9Y5q4
+        bN/t9c6gN0T6twZ4KwNpJnW5ZSoq1XVmK11OTqOyy9QOM43CPbPzHTDz+orNaJSZh9KYzm8wm0Xw
+        3FE8C0Gs6MH1fAwc4SJrKG6zHqGywKh2e8OHWKdGbaY4LnUbzkGsxm2YMywnynnHthp1xeWu3tml
+        AYb6lAdkUsexVA5L0brBLVQvMDtkvJdBBfRoAdtKo6PuQCbbr9vwAWhHcZipwQKakeGOSpkGetCO
+        nQ4zrF0exBZv/wvoCsIfoa+gWj/VydIaTiTSCwu4lfEjU4c9dV2q1gwIdX6MPQI93BO7jiAik/0H
+        ACwpJIqE6VYlnkhPTOBXgjgZEoWtoR6ZIf7YmBnZG1Wus0iobri8q3uDG207treRTU2nCs4XoXct
+        l+pKpekyp8eRYQupe3AmRDyuBkdFRBndRb5akBLpCxfwazSq8naVOEylR6/N+08nsP/bCL+JH4Dq
+        vwKtmDCMLrZSeSTHkkk4OeeUldXr5a1S4aZc5BWb2k15c21Tznc15MjqnJybk6O0cr6hcYu0Q19W
+        pVW4+WRpPbgDQfjwhjPBf199pMKPjZg3B/zwxGPBHGZPnkOOyjM5OUorr65dVeDoms3WGFfrjYrO
+        Vb/JDRAke60eisR7e3gIXXx54qEJ7EudOVnqfFWeuSRHaeXgIMvWzZ22SGgFEqERDi759se/IPwH
+        /hWqAZxjkAQBY0mQIPPHYkzEAk4JfwOdDK53ABYAAA==
+        EOF
+        a=att/Attachments
+        mkdir -p "$a/4f/15/at_1_FIXTURE" "$a/0a/10/at_2_FIXTURE" "$a/c3/03/at_3_FIXTURE"
+        echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR42mNoAAAAggCB2kUIOwAAAABJRU5ErkJggg==' | base64 -d > "$a/4f/15/at_1_FIXTURE/market.png"
+        # A 64x48 blue HEIC. The ImageMagick in this image reads HEIC but has
+        # no HEVC encoder to write one.
+        base64 -d > "$a/0a/10/at_2_FIXTURE/IMG_0042.heic" <<'EOF'
+        AAAAJGZ0eXBoZWljAAAAAG1pZjFNaVBybWlhZk1pSEJoZWljAAABi21ldGEAAAAAAAAAIWhkbHIA
+        AAAAAAAAAHBpY3QAAAAAAAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAA
+        AAABAAAADnBpdG0AAAAAAAEAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAOtp
+        cHJwAAAAymlwY28AAAATY29scm5jbHgAAgACAAaAAAAADGNsbGkAywBAAAAAFGlzcGUAAAAAAAAA
+        QAAAADAAAAAJaXJvdAAAAAAQcGl4aQAAAAADCAgIAAAAdmh2Y0MBAWAAAACwAAAAAAAe8AD8/fj4
+        AAAPA6AAAQAXQAEMAf//AWAAAAMAsAAAAwAAAwAeLAmhAAEAIUIBAQFgAAADALAAAAMAAAMAHqAg
+        gxZy5JEpJcTcCAgYAqIAAQAQRAHAckwE6RERJEkSRJEqQAAAABlpcG1hAAAAAAAAAAEAAQaBAgMF
+        hoQAAAAeaWxvYwAAAABEAAABAAEAAAABAAABvwAAABgAAAABbWRhdAAAAAAAAAAoAAAAFCYBrcCz
+        Z//1KLd8TRv0UglOg2i4
+        EOF
+        ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=1 \
+          -c:a pcm_s16le "$a/c3/03/at_3_FIXTURE/Audio Message.caf"
+      - |
+        export TZ=UTC0
+        imessage-exporter --diagnostics --db-path chat.db > diag.txt
+        for c in 'Image converter: magick' 'Audio converter: ffmpeg' 'Video converter: ffmpeg'; do
+          grep -Fxq "    $c" diag.txt || { cat diag.txt >&2; exit 1; }
+        done
+        # full turns the HEIC into a JPEG with magick and the CAF into an MP4
+        # with ffmpeg; the PNG is copied as it is.
+        imessage-exporter -p chat.db -r "$PWD/att" -f txt -c full -o out > out.log 2>&1 \
+          || { cat out.log >&2; exit 1; }
+        if grep -E 'Conversion failed|Unable to convert' out.log >&2; then exit 1; fi
+        cat > want.txt <<'EOF'
+        Mar 06, 2026  6:30:00 PM (Read by you after 2 minutes, 5 seconds)
+        robin@example.com
+        Are we still on for Friday?
+
+        Mar 06, 2026  6:33:40 PM
+        Me
+        Yes. Fish & chips at 7?
+
+        Mar 06, 2026  6:41:10 PM
+        robin@example.com
+        Photo from the market
+        attachments/0/1.png
+
+        Mar 06, 2026  6:41:15 PM
+        robin@example.com
+        attachments/0/2.jpeg
+
+        Mar 06, 2026  6:45:02 PM
+        Me
+        attachments/0/3.mp4
+
+        EOF
+        out='out/robin@example.com.txt'
+        cmp want.txt "$out" || { diff want.txt "$out" >&2; exit 1; }
+        cmp att/Attachments/4f/15/at_1_FIXTURE/market.png out/attachments/0/1.png
+        test "$(magick out/attachments/0/2.jpeg -format '%m %wx%h %[fx:p{32,24}.b>0.8 && p{32,24}.r<0.2]' info:)" = 'JPEG 64x48 1'
+        test "$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 out/attachments/0/3.mp4)" = aac
