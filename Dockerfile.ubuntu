@@ -1,0 +1,229 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS rust
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's packages are recorded before anything is installed, so that
+# runtime-deps can leave them out. Every image that installs runtime-deps is
+# built on the same base.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      git \
+      gpgv \
+      python3 \
+      xz-utils; \
+    rm -rf /var/lib/apt/lists/*
+
+# Rust comes from static.rust-lang.org instead of the distro, so that both
+# distros build with the same release. The release manifest is pinned in
+# package.yml and signed with the Rust release key, fingerprint
+# 108F 6620 5EAE B0AA A8DD 5E1C 85AB 96E6 FA1B E5FE; it lists the SHA-256 of
+# every archive that rust-toolchain.sh installs.
+ARG RUST_TOOLCHAIN_VERSION
+ARG RUST_TOOLCHAIN_SHA256
+ADD --checksum=sha256:${RUST_TOOLCHAIN_SHA256} https://static.rust-lang.org/dist/channel-rust-${RUST_TOOLCHAIN_VERSION}.toml /tmp/rust/
+ADD https://static.rust-lang.org/dist/channel-rust-${RUST_TOOLCHAIN_VERSION}.toml.asc /tmp/rust/
+COPY keys/rust.gpg /tmp/rust.gpg
+ARG TARGETARCH
+RUN --mount=type=bind,source=scripts/rust-toolchain.sh,target=/tmp/rust-toolchain.sh \
+    case "${TARGETARCH}" in \
+      amd64) arch=x86_64 ;; \
+      arm64) arch=aarch64 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    manifest="/tmp/rust/channel-rust-${RUST_TOOLCHAIN_VERSION}.toml"; \
+    gpgv --keyring /tmp/rust.gpg "${manifest}.asc" "$manifest"; \
+    sh /tmp/rust-toolchain.sh "$manifest" "${RUST_TOOLCHAIN_VERSION}" "${arch}-unknown-linux-gnu" \
+      /opt/rust /opt/rust-src > /tmp/rust-toolchain
+ENV PATH=/opt/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CARGO_HOME=/opt/cargo \
+    CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=5 \
+    CARGO_TERM_COLOR=never
+
+# cargo-auditable is built from its crate, with the crates in its Cargo.lock.
+# It runs only in the build stage below. hadolint does not carry SHELL from
+# one stage into the next, so each stage repeats it.
+FROM rust AS auditable
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ARG CARGO_AUDITABLE_VERSION
+ARG CARGO_AUDITABLE_SHA256
+ADD --checksum=sha256:${CARGO_AUDITABLE_SHA256} https://static.crates.io/crates/cargo-auditable/cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate /tmp/
+RUN mkdir /src; \
+    tar -xzf "/tmp/cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate" -C /src; \
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" \
+      --manifest-path "/src/cargo-auditable-${CARGO_AUDITABLE_VERSION}/Cargo.toml"
+ARG JOBS
+RUN --network=none \
+    cargo install --frozen --root /opt/cargo-auditable -j "${JOBS:-$(nproc)}" \
+      --path "/src/cargo-auditable-${CARGO_AUDITABLE_VERSION}"
+
+FROM rust AS build
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# imessage-exporter publishes no source tarball, so the release tag is cloned
+# and must point to the commit pinned in package.yml.
+ARG VERSION
+ARG SOURCE_COMMIT
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    printf '%s\n' "${SOURCE_COMMIT}" | grep -Eqx '[0-9a-f]{40}' \
+      || { echo "SOURCE_COMMIT must be a full commit id" >&2; exit 1; }; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "${VERSION}" \
+      https://github.com/ReagentX/imessage-exporter.git /src/imessage-exporter; \
+    test "$(git -C /src/imessage-exporter rev-parse HEAD)" = "${SOURCE_COMMIT}" \
+      || { echo "tag ${VERSION} is not commit ${SOURCE_COMMIT}" >&2; exit 1; }
+WORKDIR /src/imessage-exporter
+# Both crates of the workspace have version 0.0.0 in the tag, and upstream's
+# build.sh sets the release version in their Cargo.toml files before it
+# builds. The build makes the same change, and the matching one in
+# Cargo.lock so that --locked still holds; git diff must show those four
+# lines and nothing else. imessage-exporter ships no cargo configuration. One
+# that a later release adds would apply to this build, so the build stops
+# until the file has been read and a check of its SHA-256 added here. cargo
+# fetch then downloads the crates in Cargo.lock for this platform and checks
+# each against its checksum there.
+RUN sed -i "s/^version = \"0\.0\.0\"$/version = \"${VERSION}\"/" \
+      imessage-database/Cargo.toml imessage-exporter/Cargo.toml; \
+    sed -i -e "/^name = \"imessage-database\"$/{n;s/^version = \"0\.0\.0\"$/version = \"${VERSION}\"/;}" \
+      -e "/^name = \"imessage-exporter\"$/{n;s/^version = \"0\.0\.0\"$/version = \"${VERSION}\"/;}" Cargo.lock; \
+    git diff --numstat > /tmp/version-stamp; \
+    test "$(awk '{ a += $1; d += $2 } END { print NR, a, d }' /tmp/version-stamp)" = "3 4 4" \
+      || { git diff >&2; echo "setting the version did not change exactly four lines in three files" >&2; exit 1; }; \
+    for f in .cargo/config .cargo/config.toml; do \
+      if [ -e "$f" ]; then \
+        cat "$f" >&2 || :; \
+        echo "upstream added $f: read it, then add a check of its SHA-256 to the build" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"; \
+    for p in imessage-database imessage-exporter; do \
+      cargo pkgid --frozen -p "$p" > /tmp/pkgid; \
+      case "$(cat /tmp/pkgid)" in \
+        *"#${VERSION}" | *"@${VERSION}") ;; \
+        *) echo "$p is not version ${VERSION}: $(cat /tmp/pkgid)" >&2; exit 1 ;; \
+      esac; \
+    done
+
+# The build has no network: it reads only the crates fetched above.
+# cargo-auditable stores the list of crates in the binary's .dep-v0 section,
+# where SBOM tools and image scanners find it. Upstream's release profile is
+# used as it is. rusqlite's bundled feature compiles the SQLite that
+# libsqlite3-sys ships into the binary, so it must not load a system SQLite.
+COPY --link --from=auditable /opt/cargo-auditable/bin/cargo-auditable /opt/rust/bin/
+ARG JOBS
+RUN --network=none \
+    cargo auditable build --frozen --release -p imessage-exporter --bin imessage-exporter -j "${JOBS:-$(nproc)}"; \
+    install -D -m 755 target/release/imessage-exporter /out/usr/local/bin/imessage-exporter; \
+    bin=/out/usr/local/bin/imessage-exporter; \
+    "$bin" --version > /tmp/imessage-exporter-version; \
+    test "$(cat /tmp/imessage-exporter-version)" = "iMessage Exporter ${VERSION}" \
+      || { echo "expected iMessage Exporter ${VERSION}, got: $(cat /tmp/imessage-exporter-version)" >&2; exit 1; }; \
+    readelf -hlSdW "$bin" > /tmp/imessage-exporter-elf; \
+    grep -Eq '^ *Type: +DYN ' /tmp/imessage-exporter-elf || { cat /tmp/imessage-exporter-elf >&2; exit 1; }; \
+    grep -Fq '[Requesting program interpreter: /lib' /tmp/imessage-exporter-elf \
+      || { echo "imessage-exporter is not dynamically linked" >&2; exit 1; }; \
+    grep -Fq ' .dep-v0 ' /tmp/imessage-exporter-elf || { echo "imessage-exporter has no cargo-auditable data" >&2; exit 1; }; \
+    if grep -F 'Shared library: [libsqlite3' /tmp/imessage-exporter-elf >&2; then \
+      echo "imessage-exporter loads a system SQLite instead of its own" >&2; exit 1; \
+    fi
+
+ARG BASE_IMAGE
+ARG RUST_TOOLCHAIN_VERSION
+ARG CARGO_AUDITABLE_VERSION
+ARG CARGO_AUDITABLE_SHA256
+# imessage-exporter's license file comes from the tag, and the SQLite notice
+# is cut from the sqlite3.c that libsqlite3-sys compiled in. cargo-licenses.py
+# copies the license files of every crate that the binary records and of the
+# Rust standard library, and stops when a crate's license is not covered by
+# package.yml's license. Since that label has a GPL term, it also copies the
+# .crate file of every crate to crate-sources/, and the build checks that
+# none is missing. licenses/crates/native-covered lets libsqlite3-sys through
+# the check for crates that compile native code: the SQLite notice covers
+# what it compiles. runtime-deps lists the packages that own the libraries
+# imessage-exporter loads, minus the base image's packages, plus the packages
+# in runtime-deps.ubuntu.
+RUN --network=none \
+    --mount=type=bind,source=scripts/cargo-licenses.py,target=/tmp/cargo-licenses.py \
+    --mount=type=bind,source=licenses,target=/tmp/licenses \
+    --mount=type=bind,source=package.yml,target=/tmp/package.yml \
+    --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    meta=/out/usr/local/share/randomcontainers/imessage-exporter; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE "$meta/licenses/"; \
+    sqlite_sys="$(cargo pkgid --frozen -p libsqlite3-sys)"; \
+    sqlite_sys="${sqlite_sys##*[#@]}"; \
+    sqlite_dir="$(find /opt/cargo/registry/src -mindepth 2 -maxdepth 2 -type d -name "libsqlite3-sys-${sqlite_sys}")"; \
+    test -f "$sqlite_dir/sqlite3/sqlite3.c" || { echo "no sqlite3.c for libsqlite3-sys ${sqlite_sys}: '$sqlite_dir'" >&2; exit 1; }; \
+    awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (tolower(b) ~ /copyright/) { printf "%s", b; exit } }' \
+      "$sqlite_dir/sqlite3/sqlite3.c" > "$meta/licenses/COPYING.sqlite3.c"; \
+    grep -Fq 'The author disclaims copyright to this source code.' "$meta/licenses/COPYING.sqlite3.c" \
+      || { cat "$meta/licenses/COPYING.sqlite3.c" >&2; echo "the SQLite notice is not the one the label describes" >&2; exit 1; }; \
+    sqlite_version="$(sed -n 's/^#define SQLITE_VERSION  *"\(.*\)"$/\1/p' "$sqlite_dir/sqlite3/sqlite3.h")"; \
+    test -n "$sqlite_version"; \
+    python3 -I /tmp/cargo-licenses.py \
+      --binary /out/usr/local/bin/imessage-exporter --workspace /src/imessage-exporter --package-yml /tmp/package.yml \
+      --extra /tmp/licenses/crates --rust-src /opt/rust-src \
+      --licenses "$meta/licenses" --sources "$meta/crate-sources" > /tmp/crates; \
+    crates=$(grep -c '^crate: [^ ]* [^ ]* crates\.io ' /tmp/crates); \
+    copied=$(find "$meta/crate-sources" -name '*.crate' | wc -l); \
+    test "$copied" -eq "$crates" \
+      || { echo "the binary records $crates crates, but $copied .crate files were copied" >&2; exit 1; }; \
+    echo "${VERSION}" > "$meta/version"; \
+    { \
+      echo "https://github.com/ReagentX/imessage-exporter.git@${SOURCE_COMMIT}"; \
+      echo "https://github.com/ReagentX/imessage-exporter/tree/${SOURCE_COMMIT}"; \
+      echo "https://static.rust-lang.org/dist/channel-rust-${RUST_TOOLCHAIN_VERSION}.toml"; \
+      sed -n 's/^rust-src: \([^ ]*\) .*$/\1/p' /tmp/rust-toolchain; \
+      echo "https://static.crates.io/crates/cargo-auditable/cargo-auditable-${CARGO_AUDITABLE_VERSION}.crate"; \
+      sed -n 's/^source: //p' /tmp/crates; \
+      echo "https://github.com/randomcontainers/imessage-exporter/releases/tag/v${VERSION}"; \
+    } > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "commit: ${SOURCE_COMMIT}"; \
+      echo "version-stamp: 0.0.0 -> ${VERSION} in imessage-database/Cargo.toml, imessage-exporter/Cargo.toml and Cargo.lock"; \
+      echo "rust: ${RUST_TOOLCHAIN_VERSION}"; \
+      cat /tmp/rust-toolchain; \
+      rustc -vV; \
+      echo "linker: $(cc --version | sed -n 1p)"; \
+      echo "cargo-auditable: ${CARGO_AUDITABLE_VERSION} ${CARGO_AUDITABLE_SHA256}"; \
+      echo "rustflags: ${RUSTFLAGS:-}"; \
+      echo "cargo: auditable build --frozen --release -p imessage-exporter --bin imessage-exporter"; \
+      echo "sqlite: ${sqlite_version} (libsqlite3-sys ${sqlite_sys}, bundled)"; \
+      cat /tmp/imessage-exporter-version; \
+      echo "crates:"; \
+      sed -n 's/^crate: /  /p' /tmp/crates; \
+    } > "$meta/buildinfo"; \
+    find /out/usr/local -type f \( -perm -u+x -o -name '*.so*' \) -print0 \
+      | xargs -0 env LD_LIBRARY_PATH=/out/usr/local/lib ldd > /tmp/ldd 2>&1 || true; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/out\// { print $3 }' /tmp/ldd | sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | LC_ALL=C sort -u | LC_ALL=C comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/imessage-exporter/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /tmp/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "imessage-exporter"]
+CMD ["--help"]
